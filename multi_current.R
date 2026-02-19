@@ -2,6 +2,7 @@ library(tidyverse)
 library(readr)
 library(janitor)
 library(lubridate)
+library(scales)
 
 strip_outer_quotes <- function(x) {
   x <- as.character(x)
@@ -134,6 +135,7 @@ all_rs <- files_filtered %>%
 all_rs %>% count(source_file, version_run_date)
 
 all_rs %>%
+  filter(aggregation_period == "MONTH") %>% 
   ggplot(aes(x = period_ending, y = use_average, colour = regionid, group = regionid)) +
   geom_line() +
   geom_point(size = 1) +
@@ -148,11 +150,46 @@ all_rs %>%
   theme_minimal() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
 
+rs_m <- all_rs %>%
+  filter(aggregation_period == "MONTH") %>%
+  mutate(
+    use_fraction = use_average / nativedemand,
+    use_percent  = 100 * use_fraction
+  )
+
+
+rs_m %>%
+  ggplot(aes(x = period_ending, y = use_percent, colour = regionid, group = regionid)) +
+  geom_line() +
+  geom_point(size = 1) +
+  facet_grid(version_run_date ~ demand_poe_type, scales = "fixed") +
+  scale_x_datetime(date_labels = "%Y-%m", date_breaks = "2 months") +
+  scale_y_continuous(labels = scales::percent_format(scale = 1)) +
+  labs(
+    title = "Monthly Expected Unserved Energy (% of demand)",
+    subtitle = "USE average as share of monthly regional energy demand",
+    x = "Period ending",
+    y = "USE (% of demand)",
+    colour = "Region"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
 
 fan_all <- all_rs %>%
-  select(version_run_date, period_ending, regionid, demand_poe_type, starts_with("use_percentile")) %>%
-  pivot_longer(starts_with("use_percentile"), names_to = "p", values_to = "use") %>%
-  mutate(p = readr::parse_number(p))
+  filter(aggregation_period == "MONTH") %>%   # <- key fix
+  select(
+    version_run_date, period_ending, regionid, demand_poe_type,
+    starts_with("use_percentile")
+  ) %>%
+  pivot_longer(
+    cols = starts_with("use_percentile"),
+    names_to = "p",
+    values_to = "use"
+  ) %>%
+  mutate(p = readr::parse_number(p))  # 10, 20, ..., 100
+
 
 fan_all %>%
   filter(regionid == "NSW1") %>%
@@ -169,62 +206,178 @@ fan_all %>%
   theme_minimal() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
 
-reliability_standard <- 0.00002  # 0.002%
-irm <- 0.000006                 # 0.0006%
 
-rs_annual_all <- all_rs %>%
-  mutate(year = lubridate::year(period_ending)) %>%
-  group_by(version_run_date, year, regionid, demand_poe_type) %>%
-  summarise(
-    annual_use_mwh = sum(use_average, na.rm = TRUE),
-    annual_demand_mwh = sum(nativedemand, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(use_fraction = annual_use_mwh / annual_demand_mwh)
+####### Reliability Standard plot ---------
+reliability_standard_annual <- 0.00002  # 0.002%
+irm_annual                  <- 0.000006 # 0.0006%
 
-year_bands <- rs_annual_all %>%
-  distinct(year) %>%
-  arrange(year) %>%
+
+
+###### Log scale  -------
+
+rs_monthly_all <- all_rs %>%
+  filter(aggregation_period == "MONTH") %>%
   mutate(
-    xmin = as.numeric(factor(year)) - 0.5,
-    xmax = as.numeric(factor(year)) + 0.5,
-    shade = row_number() %% 2
+    use_fraction = if_else(nativedemand > 0,
+                           use_average / nativedemand,
+                           NA_real_)
   )
 
-rs_annual_all %>%
-  ggplot(aes(x = factor(year), y = use_fraction, fill = regionid)) +
+reliability_standard_monthly <- reliability_standard_annual / 12
+irm_monthly                  <- irm_annual / 12
+
+# region colours (optional, but helps legend clarity)
+region_cols <- c(
+  NSW1 = "#d73027",
+  QLD1 = "#e6ab02",
+  SA1  = "#1b9e77",
+  TAS1 = "#1f78b4",
+  VIC1 = "#984ea3"
+)
+
+# standards as a df (clean linetype legend, no colour legend duplication)
+standards_df <- tibble(
+  y = c(reliability_standard_annual, irm_annual,
+        reliability_standard_monthly, irm_monthly),
+  standard = factor(c(
+    "Annual Reliability Standard",
+    "Annual IRM",
+    "Monthly Equivalent Reliability Standard (÷12)",
+    "Monthly Equivalent IRM (÷12)"
+  ), levels = c(
+    "Annual Reliability Standard",
+    "Annual IRM",
+    "Monthly Equivalent Reliability Standard (÷12)",
+    "Monthly Equivalent IRM (÷12)"
+  ))
+)
+
+
+plot_df <- rs_monthly_all %>%
+  filter(
+    aggregation_period == "MONTH",
+    date(version_run_date) %in% as.Date(c("2026-01-18", "2026-01-20"))
+  ) %>%
+  mutate(
+    use_fraction_plot = pmax(use_fraction, 1e-7), # avoid log(0)
+    # nicer facet label
+    simulation_date = paste("Simulation date", as.character(date(version_run_date))),
+    poe_label = recode(demand_poe_type,
+                       "POE10" = "Probability of Exceedance: 10%",
+                       "POE50" = "Probability of Exceedance: 50%")
+  )
+
+plot_df %>%
+  ggplot(aes(x = period_ending, y = use_fraction_plot, colour = regionid, group = regionid)) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 1) +
   
-  geom_rect(
-    data = year_bands %>% filter(shade == 1),
-    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
-    inherit.aes = FALSE,
-    fill = "grey95"
+  # Reliability (red)
+  geom_hline(
+    data = standards_df %>% filter(standard %in% c(
+      "Annual Reliability Standard",
+      "Monthly Equivalent Reliability Standard (÷12)"
+    )),
+    aes(yintercept = y, linetype = standard),
+    colour = "red",
+    linewidth = 1
   ) +
   
-  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  # IRM (black)
+  geom_hline(
+    data = standards_df %>% filter(standard %in% c(
+      "Annual IRM",
+      "Monthly Equivalent IRM (÷12)"
+    )),
+    aes(yintercept = y, linetype = standard),
+    colour = "black",
+    linewidth = 1
+  ) +
   
-  geom_hline(yintercept = reliability_standard, colour = "red", linewidth = 1) +
-  geom_hline(yintercept = irm, colour = "black", linetype = "dashed") +
   
-  facet_grid(version_run_date ~ demand_poe_type, scales = "fixed") +
   
-  scale_y_continuous(
-    labels = scales::percent_format(accuracy = 0.001),
-    expand = expansion(mult = c(0, 0.05))
+  facet_grid(simulation_date ~ poe_label, scales = "fixed") +
+  
+  scale_colour_manual(values = region_cols, name = "Region") +
+  
+  scale_linetype_manual(
+    name = "Standards",
+    values = c(
+      "Annual Reliability Standard" = "solid",
+      "Annual IRM" = "solid",
+      "Monthly Equivalent Reliability Standard (÷12)" = "dashed",
+      "Monthly Equivalent IRM (÷12)" = "dashed"
+    )
+  ) +
+  
+  scale_x_datetime(
+    date_labels = "%Y-%m",
+    date_breaks = "1 month"          # monthly ticks
+  ) +
+  
+  scale_y_log10(
+    labels = percent_format(accuracy = 0.001),
+    breaks = c(1e-7, 2e-7, 5e-7, 1e-6, 2e-6, 5e-6,
+               1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4,
+               1e-3, 2e-3, 5e-3, 1e-2)
   ) +
   
   labs(
-    title = "Expected unserved energy vs reliability standard (by weekly MTPASA run)",
-    subtitle = "Annual expected USE as a share of regional energy consumption",
-    x = "Year",
-    y = "USE (% of energy)",
-    fill = "Region"
+    title = "Monthly expected unserved energy vs reliability standards",
+    subtitle = "Solid lines = actual annual standards. Dashed lines = monthly equivalent (÷12) for visual comparison.",
+    x = "Period ending",
+    y = "USE (% of monthly demand, log scale)"
   ) +
+  
+  guides(
+    linetype = guide_legend(order = 1),
+    colour   = guide_legend(order = 2)
+  )+
+
   
   theme_minimal() +
   theme(
-    panel.grid.major.x = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1),
     panel.grid.minor.x = element_blank()
   )
+
+
+##### Summary of bad months -----
+reliability_standard <- 0.00002  # 0.002%
+hours_per_year_standard  <- reliability_standard * 8760
+minutes_per_week_standard <- reliability_standard * 7 * 24 * 60
+
+cat("Annual Reliability Standard (0.002%) corresponds approximately to:\n")
+cat(sprintf("  %.2f hours per year\n", hours_per_year_standard))
+cat(sprintf("  %.2f minutes per week\n\n", minutes_per_week_standard))
+
+breaches_monthly <- all_rs %>%
+  filter(aggregation_period == "MONTH") %>%
+  filter(demand_poe_type == "POE50") %>% 
+  filter(version_run_date == as.Date("2026-01-18")) %>% 
+  mutate(
+    use_fraction = use_average / nativedemand
+  ) %>%
+  filter(use_fraction > reliability_standard) %>%   # <-- breach condition
+  mutate(
+    state = regionid,
+    percent_unserved = 100 * use_fraction,
+    multiple_of_standard = use_fraction / reliability_standard,
+    hours_per_year_equivalent = use_fraction * 8760,
+    minutes_per_week_equivalent = use_fraction * 7 * 24 * 60
+  ) %>%
+  select(
+    version_run_date,
+    period_ending,
+    state,
+    demand_poe_type,
+    percent_unserved,
+    multiple_of_standard,
+    hours_per_year_equivalent,
+    minutes_per_week_equivalent
+  ) %>%
+  arrange(version_run_date, state, period_ending)
+
+
 
 
