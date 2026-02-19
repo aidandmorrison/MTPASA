@@ -207,24 +207,17 @@ fan_all %>%
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
 
 
-####### Reliability Standard plot ---------
-reliability_standard_annual <- 0.00002  # 0.002%
-irm_annual                  <- 0.000006 # 0.0006%
+## --- Reliability Standard plot (log scale) ---
+# Keep your existing variable names; just define the "public" ones you want to use in plot + table
+reliability_standard <- 0.00002  # 0.002%
+irm                  <- 0.000006 # 0.0006%
 
-
-
-###### Log scale  -------
-
+# MONTH only
 rs_monthly_all <- all_rs %>%
   filter(aggregation_period == "MONTH") %>%
   mutate(
-    use_fraction = if_else(nativedemand > 0,
-                           use_average / nativedemand,
-                           NA_real_)
+    use_fraction = if_else(nativedemand > 0, use_average / nativedemand, NA_real_)
   )
-
-reliability_standard_monthly <- reliability_standard_annual / 12
-irm_monthly                  <- irm_annual / 12
 
 # region colours (optional, but helps legend clarity)
 region_cols <- c(
@@ -235,66 +228,64 @@ region_cols <- c(
   VIC1 = "#984ea3"
 )
 
-# standards as a df (clean linetype legend, no colour legend duplication)
+# standards df: ONLY the two lines you want
 standards_df <- tibble(
-  y = c(reliability_standard_annual, irm_annual,
-        reliability_standard_monthly, irm_monthly),
-  standard = factor(c(
-    "Annual Reliability Standard",
-    "Annual IRM",
-    "Monthly Equivalent Reliability Standard (÷12)",
-    "Monthly Equivalent IRM (÷12)"
-  ), levels = c(
-    "Annual Reliability Standard",
-    "Annual IRM",
-    "Monthly Equivalent Reliability Standard (÷12)",
-    "Monthly Equivalent IRM (÷12)"
-  ))
+  y = c(reliability_standard, irm),
+  standard = factor(c("Reliability Standard", "IRM"),
+                    levels = c("Reliability Standard", "IRM"))
 )
-
 
 plot_df <- rs_monthly_all %>%
   filter(
     aggregation_period == "MONTH",
-    date(version_run_date) %in% as.Date(c("2026-01-18", "2026-01-20"))
+    lubridate::date(version_run_date) %in% as.Date(c("2026-01-18", "2026-01-20"))
   ) %>%
   mutate(
     use_fraction_plot = pmax(use_fraction, 1e-7), # avoid log(0)
-    # nicer facet label
-    simulation_date = paste("Simulation date", as.character(date(version_run_date))),
+    simulation_date = paste("Simulation date", as.character(lubridate::date(version_run_date))),
     poe_label = recode(demand_poe_type,
                        "POE10" = "Probability of Exceedance: 10%",
                        "POE50" = "Probability of Exceedance: 50%")
-  )
+  ) %>% 
+  filter(is.finite(use_fraction_plot), use_fraction_plot > 0)
+
 
 plot_df %>%
   ggplot(aes(x = period_ending, y = use_fraction_plot, colour = regionid, group = regionid)) +
+  # Shade from 2027-09-01 through the end of the plotted horizon
+  geom_rect(
+    data = plot_df %>%
+      distinct(simulation_date, poe_label) %>%
+      mutate(
+        xmin = as.POSIXct("2027-09-01", tz = "Australia/Sydney"),
+        xmax = max(plot_df$period_ending, na.rm = TRUE),
+        ymin = min(plot_df$use_fraction_plot, na.rm = TRUE),
+        ymax = max(plot_df$use_fraction_plot, na.rm = TRUE)
+      ),
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE,
+    fill = "grey80",
+    alpha = 0.4
+  ) +
+  
   geom_line(linewidth = 0.6) +
   geom_point(size = 1) +
   
-  # Reliability (red)
+  # Reliability Standard (red) — solid only
   geom_hline(
-    data = standards_df %>% filter(standard %in% c(
-      "Annual Reliability Standard",
-      "Monthly Equivalent Reliability Standard (÷12)"
-    )),
+    data = standards_df %>% filter(standard == "Reliability Standard"),
     aes(yintercept = y, linetype = standard),
     colour = "red",
     linewidth = 1
   ) +
   
-  # IRM (black)
+  # IRM (black) — solid only
   geom_hline(
-    data = standards_df %>% filter(standard %in% c(
-      "Annual IRM",
-      "Monthly Equivalent IRM (÷12)"
-    )),
+    data = standards_df %>% filter(standard == "IRM"),
     aes(yintercept = y, linetype = standard),
     colour = "black",
     linewidth = 1
   ) +
-  
-  
   
   facet_grid(simulation_date ~ poe_label, scales = "fixed") +
   
@@ -303,28 +294,23 @@ plot_df %>%
   scale_linetype_manual(
     name = "Standards",
     values = c(
-      "Annual Reliability Standard" = "solid",
-      "Annual IRM" = "solid",
-      "Monthly Equivalent Reliability Standard (÷12)" = "dashed",
-      "Monthly Equivalent IRM (÷12)" = "dashed"
+      "Reliability Standard" = "solid",
+      "IRM" = "solid"
     )
   ) +
   
-  scale_x_datetime(
-    date_labels = "%Y-%m",
-    date_breaks = "1 month"          # monthly ticks
-  ) +
+  scale_x_datetime(date_labels = "%Y-%m", date_breaks = "1 month") +
   
   scale_y_log10(
-    labels = percent_format(accuracy = 0.001),
+    labels = scales::percent_format(accuracy = 0.001),
     breaks = c(1e-7, 2e-7, 5e-7, 1e-6, 2e-6, 5e-6,
                1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4,
                1e-3, 2e-3, 5e-3, 1e-2)
   ) +
   
   labs(
-    title = "Monthly expected unserved energy vs reliability standards",
-    subtitle = "Solid lines = actual annual standards. Dashed lines = monthly equivalent (÷12) for visual comparison.",
+    title = "Monthly expected unserved energy vs reliability settings",
+    subtitle = "Lines show the Reliability Standard (0.002%) and IRM (0.0006%) as fractions.",
     x = "Period ending",
     y = "USE (% of monthly demand, log scale)"
   ) +
@@ -332,8 +318,7 @@ plot_df %>%
   guides(
     linetype = guide_legend(order = 1),
     colour   = guide_legend(order = 2)
-  )+
-
+  ) +
   
   theme_minimal() +
   theme(
@@ -341,13 +326,14 @@ plot_df %>%
     panel.grid.minor.x = element_blank()
   )
 
+  
+
 
 ##### Summary of bad months -----
-reliability_standard <- 0.00002  # 0.002%
 hours_per_year_standard  <- reliability_standard * 8760
 minutes_per_week_standard <- reliability_standard * 7 * 24 * 60
 
-cat("Annual Reliability Standard (0.002%) corresponds approximately to:\n")
+cat("Reliability Standard (0.002%) corresponds approximately to:\n")
 cat(sprintf("  %.2f hours per year\n", hours_per_year_standard))
 cat(sprintf("  %.2f minutes per week\n\n", minutes_per_week_standard))
 
